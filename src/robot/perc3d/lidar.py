@@ -11,20 +11,90 @@ from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
 
-def ground_plane(points, seed=0, threshold=0.15, iterations=100, max_tilt=0.35):
-    """Fit the ground plane n . p + d = 0 (n unit, n_z > 0) with seeded RANSAC, then refine by SVD.
 
-    points: (N, 3) or (N, >=3), only x, y, z are used. Each iteration samples 3 distinct points
-    with np.random.default_rng(seed), skips degenerate triples and planes tilted more than max_tilt
-    radians from horizontal (|n_z| < cos(max_tilt)), and counts inliers |n . p + d| <= threshold.
-    Keep the plane with the most inliers (first one wins ties). Refit with SVD on the best inliers
-    (normal = last right-singular vector, flipped so n_z >= 0); accept the refit only if it still
-    respects max_tilt, and then recompute the inlier mask.
-    Returns (plane [nx, ny, nz, d], ground_mask (N,) bool).
-    Raises ValueError for < 3 finite points, bad settings, or when no valid plane was found.
-    """
-    # TODO 5: write your code here (see README).
-    raise NotImplementedError("TODO 5")
+def ground_plane(points, seed=0, threshold=0.15, iterations=100, max_tilt=0.35):
+    """Fit the ground plane n . p + d = 0 using seeded RANSAC and SVD refinement."""
+    points = np.asarray(points, dtype=float)
+
+    if points.ndim != 2 or points.shape[1] < 3:
+        raise ValueError("points must have shape (N, >=3)")
+    if threshold <= 0 or iterations < 1 or not (0 <= max_tilt < np.pi / 2):
+        raise ValueError("invalid RANSAC settings")
+
+    xyz = points[:, :3]
+    finite = np.all(np.isfinite(xyz), axis=1)
+    valid_points = xyz[finite]
+
+    if len(valid_points) < 3:
+        raise ValueError("at least 3 finite XYZ points are required")
+
+    rng = np.random.default_rng(seed)
+    min_nz = np.cos(max_tilt)
+
+    best_plane = None
+    best_mask = None
+    best_count = 0
+
+    for _ in range(iterations):
+        sample = valid_points[rng.choice(len(valid_points), 3, replace=False)]
+
+        v1 = sample[1] - sample[0]
+        v2 = sample[2] - sample[0]
+        normal = np.cross(v1, v2)
+        norm = np.linalg.norm(normal)
+
+        if norm < 1e-10:
+            continue
+
+        normal /= norm
+
+        if normal[2] < 0:
+            normal = -normal
+
+        if normal[2] < min_nz:
+            continue
+
+        d = -np.dot(normal, sample[0])
+        distances = np.abs(valid_points @ normal + d)
+        inliers = distances <= threshold
+        count = int(np.count_nonzero(inliers))
+
+        if count > best_count:
+            best_count = count
+            best_plane = np.r_[normal, d]
+            best_mask = inliers
+
+    if best_plane is None:
+        raise ValueError("no valid ground plane found")
+
+    # Refine the best plane using SVD on its inliers.
+    inlier_points = valid_points[best_mask]
+    center = inlier_points.mean(axis=0)
+    centered = inlier_points - center
+
+    _, _, vh = np.linalg.svd(centered, full_matrices=False)
+    normal = vh[-1]
+    normal /= np.linalg.norm(normal)
+
+    if normal[2] < 0:
+        normal = -normal
+
+    # Accept the refinement only if its tilt is valid.
+    if normal[2] >= min_nz:
+        d = -np.dot(normal, center)
+        plane = np.r_[normal, d]
+    else:
+        plane = best_plane
+
+    # Recompute inliers using the final plane.
+    final_valid_mask = (
+        np.abs(valid_points @ plane[:3] + plane[3]) <= threshold
+    )
+
+    ground_mask = np.zeros(len(points), dtype=bool)
+    ground_mask[np.flatnonzero(finite)] = final_valid_mask
+
+    return plane, ground_mask
 
 
 def dbscan(points, eps=0.6, min_points=5):
@@ -69,15 +139,46 @@ def dbscan(points, eps=0.6, min_points=5):
     return labels
 
 
-def cluster_boxes(points, labels):
-    """One axis-aligned box per DBSCAN cluster (label -1 = noise is ignored).
 
-    For cluster points with min corner lo and max corner hi (x, y, z):
-    box = [centre_x, centre_y, centre_z, hi_x - lo_x, hi_y - lo_y, hi_z - lo_z, 0.0].
-    Boxes are ordered by increasing label; returns a list of 7-float lists.
-    """
-    # TODO 6: write your code here (see README).
-    raise NotImplementedError("TODO 6")
+def cluster_boxes(points, labels):
+    """Create one axis-aligned 3D box per DBSCAN cluster, ignoring noise."""
+    points = np.asarray(points, dtype=float)
+    labels = np.asarray(labels)
+
+    if points.ndim != 2 or points.shape[1] < 3:
+        raise ValueError("points must have shape (N, >=3)")
+    if labels.ndim != 1 or len(labels) != len(points):
+        raise ValueError("labels must have one value per point")
+
+    xyz = points[:, :3]
+    boxes = []
+
+    for label in sorted(np.unique(labels)):
+        if label == -1:
+            continue
+
+        cluster = xyz[labels == label]
+
+        if len(cluster) == 0:
+            continue
+
+        lo = cluster.min(axis=0)
+        hi = cluster.max(axis=0)
+
+        center = (lo + hi) / 2
+        size = hi - lo
+
+        boxes.append([
+            float(center[0]),
+            float(center[1]),
+            float(center[2]),
+            float(size[0]),
+            float(size[1]),
+            float(size[2]),
+            0.0,
+        ])
+
+    return boxes
 
 
 def match(scores, threshold):
@@ -139,16 +240,44 @@ def bev_iou(a, b):
     return float(np.clip(inter / (a[3] * a[4] + b[3] * b[4] - inter), 0, 1))
 
 
-def evaluate_boxes(pred, truth, iou_threshold=0.3):
-    """Class-agnostic BEV evaluation of predicted boxes against ground-truth boxes.
 
-    Build the (n_truth, n_pred) matrix of bev_iou, match one-to-one with match(scores, iou_threshold).
-    tp = matched pairs, fp = n_pred - tp, fn = n_truth - tp,
-    precision = tp / n_pred (0.0 if no prediction), recall = tp / n_truth (0.0 if no truth).
-    Returns dict tp, fp, fn, precision, recall, mean_iou (mean IoU of matched pairs, 0.0 if none).
-    """
-    # TODO 7: write your code here (see README).
-    raise NotImplementedError("TODO 7")
+def evaluate_boxes(pred, truth, iou_threshold=0.3):
+    """Evaluate predicted boxes against ground truth using one-to-one BEV IoU matching."""
+    pred = np.asarray(pred, dtype=float).reshape(-1, 7)
+    truth = np.asarray(truth, dtype=float).reshape(-1, 7)
+
+    n_pred = len(pred)
+    n_truth = len(truth)
+
+    scores = np.zeros((n_truth, n_pred), dtype=float)
+
+    for i in range(n_truth):
+        for j in range(n_pred):
+            scores[i, j] = bev_iou(truth[i], pred[j])
+
+    pairs = match(scores, iou_threshold)
+
+    tp = len(pairs)
+    fp = n_pred - tp
+    fn = n_truth - tp
+
+    precision = tp / n_pred if n_pred else 0.0
+    recall = tp / n_truth if n_truth else 0.0
+
+    mean_iou = (
+        float(np.mean([scores[i, j] for i, j in pairs]))
+        if tp else 0.0
+    )
+
+    return {
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "precision": float(precision),
+        "recall": float(recall),
+        "mean_iou": mean_iou,
+    }
+
 
 
 def detect(points, seed=0, threshold=0.15, eps=0.6, min_points=5, max_range=40.0, ground="ransac"):

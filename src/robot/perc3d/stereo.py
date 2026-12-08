@@ -27,9 +27,22 @@ def sgbm(left, right, num_disparities=32, block_size=5, uniqueness=10):
 
 
 def disparity_to_depth(disparity, focal_px, baseline=BASELINE):
-    """Depth z = f * B / d for a rectified pair (f in pixels, B in metres, d in pixels).
 
-    Pixels with d <= 0 or non-finite d have no depth: return NaN there. Output is float.
-    """
+    disparity = np.asarray(disparity, dtype=float)
+
+    if not np.isfinite(focal_px) or focal_px <= 0:
+        raise ValueError("focal_px must be finite and positive")
+
+    if not np.isfinite(baseline) or baseline <= 0:
+        raise ValueError("baseline must be finite and positive")
+
+    depth = np.full(disparity.shape, np.nan, dtype=float)
+
+    valid = np.isfinite(disparity) & (disparity > 0)
+
+    depth[valid] = focal_px * baseline / disparity[valid]
+
+    return depth
+
     # TODO 9: write your code here (see README).
     raise NotImplementedError("TODO 9")

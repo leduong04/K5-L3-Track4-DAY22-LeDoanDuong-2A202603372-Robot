@@ -120,14 +120,24 @@ def render(scene, width=160, height=120, seed=0, baseline=0.0, texture=False):
             depth.reshape(height, width).astype(np.float32))
 
 
+
 def backproject(depth, K):
     """(N, 3) points in the OpenCV camera frame for every finite pixel with depth > 0.
 
-    Pixel (v, u) with depth z maps to x = (u - cx) z / fx, y = (v - cy) z / fy, z.
+    Pixel (v, u) with depth z maps to x = (u - cx) z / fx, y = (v - cy) z / fy.
     Points are returned in row-major pixel order.
     """
-    # TODO 1: write your code here (see README).
-    raise NotImplementedError("TODO 1")
+    depth = np.asarray(depth, dtype=float)
+    K = np.asarray(K, dtype=float)
+
+    v, u = np.indices(depth.shape)
+    valid = np.isfinite(depth) & (depth > 0)
+
+    z = depth[valid]
+    x = (u[valid] - K[0, 2]) * z / K[0, 0]
+    y = (v[valid] - K[1, 2]) * z / K[1, 1]
+
+    return np.column_stack((x, y, z))
 
 
 def project_points(points_cam, K, shape):
@@ -136,8 +146,41 @@ def project_points(points_cam, K, shape):
     Only points with z > 0 are used; u = round(fx x / z + cx), v = round(fy y / z + cy) must fall
     inside the image.
     """
-    # TODO 2: write your code here (see README).
-    raise NotImplementedError("TODO 2")
+    points_cam = np.asarray(points_cam, dtype=float)
+    K = np.asarray(K, dtype=float)
+    height, width = shape
+
+    # Use infinity so np.minimum.at can correctly keep the nearest positive depth.
+    depth = np.full((height, width), np.inf, dtype=float)
+
+    if points_cam.size == 0:
+        return np.zeros((height, width), dtype=float)
+
+    x, y, z = points_cam[:, 0], points_cam[:, 1], points_cam[:, 2]
+
+    valid = (
+        np.isfinite(x)
+        & np.isfinite(y)
+        & np.isfinite(z)
+        & (z > 0)
+    )
+
+    x, y, z = x[valid], y[valid], z[valid]
+
+    u = np.rint(K[0, 0] * x / z + K[0, 2]).astype(int)
+    v = np.rint(K[1, 1] * y / z + K[1, 2]).astype(int)
+
+    inside = (u >= 0) & (u < width) & (v >= 0) & (v < height)
+
+    u, v, z = u[inside], v[inside], z[inside]
+
+    flat_indices = v * width + u
+    np.minimum.at(depth.ravel(), flat_indices, z)
+
+    # Pixels without projected points must be 0.
+    depth[~np.isfinite(depth)] = 0.0
+
+    return depth
 
 
 def sparse_lidar_like(depth, K, row_step=6, col_step=2):
